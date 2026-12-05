@@ -307,7 +307,10 @@ test("V03 Better Auth identity integration and V01/V02 regression", async (t) =>
 
     await assert.rejects(
       pool.query('DELETE FROM "core"."user" WHERE "id" = $1', [userId]),
-      (error) => error?.code === "23503",
+      // PostgreSQL reports ON DELETE RESTRICT as 23001 (restrict_violation) and a
+      // NO ACTION check as 23503 (foreign_key_violation); both mean the
+      // constraint blocked the delete, so both are accepted here.
+      (error) => error?.code === "23503" || error?.code === "23001",
       "a session alone must prevent principal deletion",
     );
     const { rows } = await pool.query(
@@ -332,7 +335,8 @@ test("V03 Better Auth identity integration and V01/V02 regression", async (t) =>
 
     await assert.rejects(
       pool.query('DELETE FROM "core"."user" WHERE "id" = $1', [userId]),
-      (error) => error?.code === "23503",
+      // Same RESTRICT (23001) versus NO ACTION (23503) distinction as above.
+      (error) => error?.code === "23503" || error?.code === "23001",
       "an account alone must prevent principal deletion",
     );
     const { rows } = await pool.query(

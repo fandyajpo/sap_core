@@ -181,7 +181,7 @@ export function OrganizationShell({
                   </li>
                 </>
               )}
-            </ul>
+            </ol>
           </nav>
 
           <div className={styles.topbarActions}>
