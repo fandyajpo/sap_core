@@ -3,37 +3,41 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import pg from "pg";
+import { assertDisposablePostgresUrl, assertLocalHttpOrigin } from "./v04-integration-safety.mjs";
 
 const { Pool } = pg;
+// Strict target guards: only the exact disposable database and loopback auth
+// origin CI provisions may be used; there is no fallback. See
+// tests/v04-integration-safety.mjs.
+assertDisposablePostgresUrl({
+  value: process.env.DATABASE_URL,
+  suiteLabel: "V04 session HTTP tests",
+  optInEnvName: "V04_SESSION_HTTP_ALLOW_DISPOSABLE_DB",
+  expectedPort: 55432,
+  expectedDatabase: "sap_core_v03_test",
+  expectedUsers: ["sap_core"],
+});
+const auth = assertLocalHttpOrigin({
+  value: process.env.BETTER_AUTH_URL,
+  suiteLabel: "V04 session HTTP tests",
+  optInEnvName: "V04_SESSION_HTTP_ALLOW_DISPOSABLE_DB",
+  // Mirrors .github/workflows/validation.yml (BETTER_AUTH_URL of the v03 job).
+  expectedOrigin: "http://127.0.0.1:3000",
+});
+
+const authURL = auth.baseUrl;
+const authOrigin = auth.origin;
 const databaseUrl = process.env.DATABASE_URL;
-const parsed = databaseUrl ? new URL(databaseUrl) : null;
-const authBaseURL = process.env.BETTER_AUTH_URL;
-const localHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
-
-if (
-  process.env.V04_SESSION_HTTP_ALLOW_DISPOSABLE_DB !== "1" ||
-  !parsed ||
-  !localHosts.has(parsed.hostname) ||
-  parsed.port !== "55432" ||
-  decodeURIComponent(parsed.pathname.slice(1)) !== "sap_core_v03_test" ||
-  !authBaseURL
-) {
-  throw new Error("V04 session HTTP tests require explicit disposable DB approval and localhost:55432/sap_core_v03_test.");
-}
-
-const authURL = authBaseURL.replace(/\/+$/, "");
-const authOrigin = new URL(authBaseURL).origin;
 const pool = new Pool({ connectionString: databaseUrl, max: 8 });
 const prefix = `v04-session-http-${randomUUID()}-`;
 const actors = [];
-const organizationIds = [];
 let ownerRoleId;
 
 function authRequest(path, { method = "GET", body, cookie } = {}) {
   const headers = { origin: authOrigin };
   if (body !== undefined) headers["content-type"] = "application/json";
   if (cookie) headers.cookie = cookie;
-  return fetch(`${authURL}/api/auth${path}`, {
+  return httpFetch(`${authURL}/api/auth${path}`, {
     method,
     headers,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -45,6 +49,14 @@ function sessionCookie(response) {
     ? response.headers.getSetCookie()
     : [response.headers.get("set-cookie") ?? ""];
   return cookies.map((value) => value.split(";", 1)[0]).filter(Boolean).join("; ");
+}
+
+// Every HTTP request in this suite must stay on the validated loopback
+// origin and must never follow a redirect: a redirect could carry the
+// session cookie to another host. httpFetch pins redirect: "error" onto
+// every request so no caller can bypass it.
+function httpFetch(url, init = {}) {
+  return fetch(url, { ...init, redirect: "error" });
 }
 
 async function waitForActivity(pattern, label, timeoutMs = 10_000) {
@@ -81,6 +93,11 @@ async function createActor(label, organizationRoleCode = "ORG_OWNER") {
   const userId = signupBody?.user?.id;
   assert.equal(typeof userId, "string");
   const cookie = sessionCookie(signup);
+  // Track the actor as soon as Better Auth confirms the user exists, before
+  // any fixture SQL runs, so a partially completed setup is still signed out
+  // and deleted by teardown instead of leaking an untracked user.
+  const actor = { userId, email, cookie, sessionId: null, organizationId: null, membershipId: null };
+  actors.push(actor);
   assert.match(cookie, /session_token=/);
 
   const { rows: sessions } = await pool.query(
@@ -88,11 +105,15 @@ async function createActor(label, organizationRoleCode = "ORG_OWNER") {
     [userId],
   );
   assert.equal(sessions.length, 1);
-  const sessionId = sessions[0].id;
+  actor.sessionId = sessions[0].id;
 
   const organizationId = randomUUID();
   const membershipId = randomUUID();
-  organizationIds.push(organizationId);
+  // Record the generated IDs before attempting their inserts so a partially
+  // completed actor setup stays attributable in diagnostics and can still be
+  // signed out.
+  actor.organizationId = organizationId;
+  actor.membershipId = membershipId;
   await pool.query(
     'INSERT INTO "core"."organization" ("id", "created_at", "updated_at") VALUES ($1, NOW(), NOW())',
     [organizationId],
@@ -129,8 +150,6 @@ async function createActor(label, organizationRoleCode = "ORG_OWNER") {
     [randomUUID(), membershipId, organizationRoles[0].id, userId],
   );
 
-  const actor = { userId, email, cookie, sessionId, organizationId, membershipId };
-  actors.push(actor);
   return actor;
 }
 
@@ -186,6 +205,25 @@ before(async () => {
 });
 
 after(async () => {
+  // Teardown boundary: this suite creates role-assignment history and
+  // Organization membership rows. `core.organization_role_assignment`,
+  // `core.company_role_assignment` and `core.plant_role_assignment` reject
+  // DELETE through the `protect_role_assignment_history` trigger (SQLSTATE
+  // 55000), and their RESTRICT foreign keys make the parent memberships,
+  // Organizations and Better Auth users undeletable. Removing those rows is
+  // therefore impossible by design and is intentionally not attempted.
+  //
+  // The cleanup boundary is strict disposable-database isolation, enforced by
+  // the guards at the top of this file: explicit per-suite opt-in, loopback
+  // host only, exact port 55432, exact database `sap_core_v03_test`, the exact
+  // username, and every request pinned to `http://127.0.0.1:3000` with
+  // redirects rejected. CI provisions a fresh database per job.
+  //
+  // Teardown signs every tracked actor out (revoking the Better Auth session
+  // without deleting protected history) — actors are tracked the moment signup
+  // confirms the user, so a partially completed setup is still signed out —
+  // then closes the pool. Every teardown error is preserved and rethrown
+  // instead of swallowed.
   const errors = [];
   for (const actor of actors) {
     try {
@@ -195,29 +233,11 @@ after(async () => {
     }
   }
   try {
-    if (organizationIds.length > 0) {
-      await pool.query(
-        `UPDATE "core"."organization_role_assignment"
-            SET "revoked_at" = NOW()
-          WHERE "revoked_at" IS NULL
-            AND "organizationMembershipId" IN (
-              SELECT "id" FROM "core"."organization_membership"
-              WHERE "organizationId" = ANY($1::uuid[])
-            )`,
-        [organizationIds],
-      );
-      await pool.query(
-        `UPDATE "core"."organization_membership"
-            SET "status" = 'SUSPENDED'::"core"."OrganizationMembershipStatus"
-          WHERE "organizationId" = ANY($1::uuid[])`,
-        [organizationIds],
-      );
-    }
+    await pool.end();
   } catch (error) {
     errors.push(error);
   }
-  await pool.end();
-  if (errors.length) throw new AggregateError(errors, "V04 session HTTP fixture cleanup failed.");
+  if (errors.length) throw new AggregateError(errors, "V04 session HTTP teardown failed; the disposable database must be discarded.");
 });
 
 test("real Better Auth HTTP sign-out waits behind a protected request that acquired the session lock first", async () => {
@@ -231,7 +251,7 @@ test("real Better Auth HTTP sign-out waits behind a protected request that acqui
     blockerOpen = true;
     await blocker.query('LOCK TABLE "core"."organization_membership" IN ACCESS EXCLUSIVE MODE');
 
-    requestPromise = fetch(
+    requestPromise = httpFetch(
       `${authURL}/api/organizations/${actor.organizationId}/members`,
       { headers: { cookie: actor.cookie } },
     );
@@ -266,7 +286,7 @@ test("real Better Auth HTTP sign-out waits behind a protected request that acqui
     );
     assert.equal(rows.length, 0, "sign-out must delete the session after the protected transaction releases its lock");
 
-    const afterRevocation = await fetch(
+    const afterRevocation = await httpFetch(
       `${authURL}/api/organizations/${actor.organizationId}/members`,
       { headers: { cookie: actor.cookie } },
     );
@@ -295,7 +315,7 @@ test("revocation-first HTTP ordering rejects the cookie before tenant protected 
   );
   assert.equal(rows.length, 0);
 
-  const protectedResponse = await fetch(
+  const protectedResponse = await httpFetch(
     `${authURL}/api/organizations/${actor.organizationId}/members`,
     { headers: { cookie: actor.cookie } },
   );
@@ -314,7 +334,7 @@ test("database connection failure while acquiring the session row lock fails the
       [actor.sessionId],
     );
 
-    const requestPromise = fetch(
+    const requestPromise = httpFetch(
       `${authURL}/api/organizations/${actor.organizationId}/members`,
       { headers: { cookie: actor.cookie } },
     );
@@ -350,22 +370,21 @@ test("tenant HTTP routes reject cross-Organization identifiers and spoofed role-
     'INSERT INTO "core"."organization" ("id", "created_at", "updated_at") VALUES ($1, NOW(), NOW())',
     [foreignOrganizationId],
   );
-  organizationIds.push(foreignOrganizationId);
 
   const requests = [
-    fetch(`${authURL}/api/organizations/${foreignOrganizationId}/members`, {
+    httpFetch(`${authURL}/api/organizations/${foreignOrganizationId}/members`, {
       headers: { cookie: actor.cookie },
     }),
-    fetch(`${authURL}/api/organizations/${foreignOrganizationId}/roles`, {
+    httpFetch(`${authURL}/api/organizations/${foreignOrganizationId}/roles`, {
       headers: { cookie: actor.cookie },
     }),
-    fetch(`${authURL}/api/organizations/${foreignOrganizationId}/companies/${randomUUID()}`, {
+    httpFetch(`${authURL}/api/organizations/${foreignOrganizationId}/companies/${randomUUID()}`, {
       headers: { cookie: actor.cookie },
     }),
-    fetch(`${authURL}/api/organizations/${foreignOrganizationId}/companies/${randomUUID()}/plants/${randomUUID()}`, {
+    httpFetch(`${authURL}/api/organizations/${foreignOrganizationId}/companies/${randomUUID()}/plants/${randomUUID()}`, {
       headers: { cookie: actor.cookie },
     }),
-    fetch(
+    httpFetch(
       `${authURL}/api/organizations/${foreignOrganizationId}/roles/assignments?scope=ORGANIZATION&parentId=${randomUUID()}&userId=${actor.userId}`,
       { headers: { cookie: actor.cookie } },
     ),
@@ -376,7 +395,7 @@ test("tenant HTTP routes reject cross-Organization identifiers and spoofed role-
     assert.equal(response.status, 403, body.slice(0, 500));
   }
 
-  const spoofedAssignment = await fetch(
+  const spoofedAssignment = await httpFetch(
     `${authURL}/api/organizations/${actor.organizationId}/roles/assignments`,
     {
       method: "POST",
@@ -393,12 +412,12 @@ test("tenant HTTP routes reject cross-Organization identifiers and spoofed role-
   const spoofedBody = await spoofedAssignment.text();
   assert.equal(spoofedAssignment.status, 400, spoofedBody.slice(0, 500));
 
-  const invalidOrganization = await fetch(`${authURL}/api/organizations/not-a-uuid/members`, {
+  const invalidOrganization = await httpFetch(`${authURL}/api/organizations/not-a-uuid/members`, {
     headers: { cookie: actor.cookie },
   });
   assert.equal(invalidOrganization.status, 400);
 
-  const malformedJson = await fetch(
+  const malformedJson = await httpFetch(
     `${authURL}/api/organizations/${actor.organizationId}/roles/assignments`,
     {
       method: "POST",
@@ -408,7 +427,7 @@ test("tenant HTTP routes reject cross-Organization identifiers and spoofed role-
   );
   assert.equal(malformedJson.status, 400);
 
-  const malformedRevision = await fetch(
+  const malformedRevision = await httpFetch(
     `${authURL}/api/organizations/${actor.organizationId}/roles/${ownerRoleId}/revisions`,
     {
       method: "POST",
@@ -431,7 +450,7 @@ test("membership suspension waits for a protected tenant request that locked mem
     blockerOpen = true;
     await blocker.query('LOCK TABLE "core"."role_permission_grant" IN ACCESS EXCLUSIVE MODE');
 
-    requestPromise = fetch(
+    requestPromise = httpFetch(
       `${authURL}/api/organizations/${actor.organizationId}/members`,
       { headers: { cookie: actor.cookie } },
     );
@@ -548,17 +567,17 @@ test("effective role-assignment locks serialize protected reads against concurre
 });
 
 test("unauthenticated HTTP requests are rejected before role-assignment request validation", async () => {
-  const members = await fetch(
+  const members = await httpFetch(
     `${authURL}/api/organizations/${randomUUID()}/members`,
   );
   assert.equal(members.status, 401);
 
-  const assignmentsGet = await fetch(
+  const assignmentsGet = await httpFetch(
     `${authURL}/api/organizations/${randomUUID()}/roles/assignments?scope=ORGANIZATION&parentId=${randomUUID()}&userId=anonymous`,
   );
   assert.equal(assignmentsGet.status, 401);
 
-  const assignmentsPost = await fetch(
+  const assignmentsPost = await httpFetch(
     `${authURL}/api/organizations/${randomUUID()}/roles/assignments`,
     {
       method: "POST",
@@ -580,11 +599,11 @@ test("suspended Organization membership is denied by protected HTTP readers", as
   );
 
   const [members, assignments] = await Promise.all([
-    fetch(
+    httpFetch(
       `${authURL}/api/organizations/${actor.organizationId}/members`,
       { headers: { cookie: actor.cookie } },
     ),
-    fetch(
+    httpFetch(
       `${authURL}/api/organizations/${actor.organizationId}/roles/assignments?scope=ORGANIZATION&parentId=${actor.membershipId}&userId=${actor.userId}`,
       { headers: { cookie: actor.cookie } },
     ),
@@ -597,16 +616,16 @@ test("suspended Organization membership is denied by protected HTTP readers", as
 test("Company and Plant HTTP readers isolate sibling scopes using persisted scoped grants", async () => {
   const actor = await createCompanyPlantScopedActor("sibling-scope-boundary");
   const [companyAllowed, companySibling, plantAllowed, plantSibling] = await Promise.all([
-    fetch(`${authURL}/api/organizations/${actor.organizationId}/companies/${actor.companyA}`, {
+    httpFetch(`${authURL}/api/organizations/${actor.organizationId}/companies/${actor.companyA}`, {
       headers: { cookie: actor.cookie },
     }),
-    fetch(`${authURL}/api/organizations/${actor.organizationId}/companies/${actor.companyB}`, {
+    httpFetch(`${authURL}/api/organizations/${actor.organizationId}/companies/${actor.companyB}`, {
       headers: { cookie: actor.cookie },
     }),
-    fetch(`${authURL}/api/organizations/${actor.organizationId}/companies/${actor.companyA}/plants/${actor.plantA}`, {
+    httpFetch(`${authURL}/api/organizations/${actor.organizationId}/companies/${actor.companyA}/plants/${actor.plantA}`, {
       headers: { cookie: actor.cookie },
     }),
-    fetch(`${authURL}/api/organizations/${actor.organizationId}/companies/${actor.companyA}/plants/${actor.plantB}`, {
+    httpFetch(`${authURL}/api/organizations/${actor.organizationId}/companies/${actor.companyA}/plants/${actor.plantB}`, {
       headers: { cookie: actor.cookie },
     }),
   ]);
@@ -619,7 +638,7 @@ test("Company and Plant HTTP readers isolate sibling scopes using persisted scop
 
 test("Organization custom-role HTTP creation rejects permissions outside the approved delegation allowlist", async () => {
   const actor = await createActor("nondelegable-role-permission");
-  const response = await fetch(
+  const response = await httpFetch(
     `${authURL}/api/organizations/${actor.organizationId}/roles`,
     {
       method: "POST",

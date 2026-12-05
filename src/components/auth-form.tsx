@@ -5,11 +5,20 @@ import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { authClient } from "@/lib/auth-client";
 
-type AuthFormProps = {
-  mode: "sign-in" | "register";
-};
+type AuthFormHeadingLevel = 1 | 2 | 3;
 
-export function AuthForm({ mode }: AuthFormProps) {
+interface AuthFormProps {
+  mode: "sign-in" | "register";
+  /**
+   * Heading tag for the card title. The dedicated auth pages use h1;
+   * pass a deeper level when embedding the card inside another page
+   * (e.g. the UI showcase) so heading hierarchy stays semantic.
+   */
+  headingLevel?: AuthFormHeadingLevel;
+}
+
+export function AuthForm({ headingLevel = 1, mode }: AuthFormProps) {
+  const Heading = `h${headingLevel}` as `h${AuthFormHeadingLevel}`;
   const router = useRouter();
   const [isPending, setIsPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -57,8 +66,7 @@ export function AuthForm({ mode }: AuthFormProps) {
   }
 
   return (
-    <main className="auth-page">
-      <section className="auth-card" aria-labelledby="auth-title">
+    <section className="auth-card" aria-labelledby="auth-title">
         <div className="brand-lockup">
           <span className="brand-mark" aria-hidden="true">SC</span>
           <span className="brand-name">SAP Core</span>
@@ -66,7 +74,7 @@ export function AuthForm({ mode }: AuthFormProps) {
 
         <div className="auth-heading">
           <p className="eyebrow">Secure workspace</p>
-          <h1 id="auth-title">{isRegistration ? "Create your account" : "Welcome back"}</h1>
+          <Heading id="auth-title">{isRegistration ? "Create your account" : "Welcome back"}</Heading>
           <p className="auth-description">
             {isRegistration
               ? "Register with your email to access the SAP Core workspace."
@@ -81,6 +89,7 @@ export function AuthForm({ mode }: AuthFormProps) {
               <input
                 autoComplete="name"
                 className="text-input"
+                aria-describedby={error ? "auth-form-error" : undefined}
                 disabled={isPending}
                 id="name"
                 name="name"
@@ -95,6 +104,7 @@ export function AuthForm({ mode }: AuthFormProps) {
             <input
               autoComplete="email"
               className="text-input"
+              aria-describedby={error ? "auth-form-error" : undefined}
               disabled={isPending}
               id="email"
               name="email"
@@ -108,6 +118,7 @@ export function AuthForm({ mode }: AuthFormProps) {
             <input
               autoComplete={isRegistration ? "new-password" : "current-password"}
               className="text-input"
+              aria-describedby={error ? "auth-form-error" : undefined}
               disabled={isPending}
               id="password"
               minLength={8}
@@ -118,7 +129,7 @@ export function AuthForm({ mode }: AuthFormProps) {
           </label>
 
           {error && (
-            <p className="auth-error" role="alert">
+            <p className="auth-error" id="auth-form-error" role="alert">
               {error}
             </p>
           )}
@@ -140,6 +151,5 @@ export function AuthForm({ mode }: AuthFormProps) {
           company or plant data are checked separately.
         </p>
       </section>
-    </main>
   );
 }

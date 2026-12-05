@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
 import pg from "pg";
+import { assertDisposablePostgresUrl } from "./v04-integration-safety.mjs";
 
 const { Client } = pg;
 const migrationUrl = process.env.MIGRATION_DATABASE_URL;
@@ -11,32 +12,41 @@ if (!migrationUrl || !runtimeUrl) {
   throw new Error("MIGRATION_DATABASE_URL (owner) and DATABASE_URL (runtime) are required.");
 }
 
-function assertDisposableUrl(value, expectedUser) {
-  const parsed = new URL(value);
-  const database = decodeURIComponent(parsed.pathname.slice(1));
-  if (
-    !["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname) ||
-    parsed.port !== "55437" ||
-    database !== "sap_core_v04_rls_test" ||
-    decodeURIComponent(parsed.username) !== expectedUser
-  ) {
-    throw new Error(`V04 RLS tests require localhost:55437/sap_core_v04_rls_test as ${expectedUser}.`);
-  }
-}
-if (process.env.V04_RLS_ALLOW_DISPOSABLE_DB !== "1") {
-  throw new Error("V04 RLS tests require explicit disposable database approval.");
-}
-assertDisposableUrl(migrationUrl, "sap_core");
-assertDisposableUrl(runtimeUrl, "sap_core_runtime");
+// Strict target guard: the suite runs only against the exact disposable
+// database CI provisions for it (V04_RLS_ALLOW_DISPOSABLE_DB=1,
+// localhost:55437/sap_core_v04_rls_test), as the owner role for migrations and
+// fixtures and as the dedicated runtime role for the RLS checks. No fallback
+// target is ever used.
+assertDisposablePostgresUrl({
+  value: migrationUrl,
+  suiteLabel: "V04 RLS tests",
+  optInEnvName: "V04_RLS_ALLOW_DISPOSABLE_DB",
+  expectedPort: 55437,
+  expectedDatabase: "sap_core_v04_rls_test",
+  expectedUsers: ["sap_core"],
+});
+assertDisposablePostgresUrl({
+  value: runtimeUrl,
+  suiteLabel: "V04 RLS tests",
+  optInEnvName: "V04_RLS_ALLOW_DISPOSABLE_DB",
+  expectedPort: 55437,
+  expectedDatabase: "sap_core_v04_rls_test",
+  expectedUsers: ["sap_core_runtime"],
+});
 
 const owner = new Client({ connectionString: migrationUrl });
 const runtime = new Client({ connectionString: runtimeUrl });
 let connected = false;
+let runtimeRoleCreated = false;
 
+// Fixture ids are unique per run (prefixed random UUIDs) so this suite can
+// never collide with pre-existing rows. They are deliberately not used to
+// delete anything: see the teardown boundary note at the end of the file.
+const runId = randomUUID();
 const ids = {
-  actorA: "v04-rls-actor-a",
-  memberA: "v04-rls-member-a",
-  actorB: "v04-rls-actor-b",
+  actorA: `v04-rls-${runId}-actor-a`,
+  memberA: `v04-rls-${runId}-member-a`,
+  actorB: `v04-rls-${runId}-actor-b`,
   orgA: randomUUID(),
   orgB: randomUUID(),
   companyA1: randomUUID(),
@@ -184,9 +194,24 @@ async function seedOwnerFixtures() {
 test("non-owner runtime role enforces tenant RLS, bootstrap, target scoping, and identity-table exclusion", async () => {
   await owner.connect();
   connected = true;
+  // Adversarial guard: the suite must provision its own runtime role on a
+  // fresh disposable instance. A pre-existing sap_core_runtime means the
+  // database is not a fresh disposable database (the role's original state —
+  // grants, options, memberships — could not be restored after the run), so
+  // refuse instead of granting onto it, and require a fresh disposable
+  // instance.
+  const { rows: preExistingRuntimeRole } = await owner.query(
+    "SELECT 1 FROM pg_roles WHERE rolname = 'sap_core_runtime'",
+  );
+  if (preExistingRuntimeRole.length > 0) {
+    throw new Error(
+      "sap_core_runtime already exists; V04 RLS tests require a fresh disposable database where the runtime role does not pre-exist.",
+    );
+  }
   await owner.query(
     `CREATE ROLE sap_core_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`,
   );
+  runtimeRoleCreated = true;
   await owner.query('GRANT USAGE ON SCHEMA "core" TO sap_core_runtime');
   await owner.query(`GRANT SELECT, INSERT, UPDATE ON
     "core"."organization", "core"."company", "core"."plant",
@@ -344,5 +369,34 @@ test("non-owner runtime role enforces tenant RLS, bootstrap, target scoping, and
 });
 
 after(async () => {
-  if (connected) await owner.end();
+  // Teardown boundary: this suite writes append-only governance evidence
+  // (`break_glass_access_audit`, `role_definition_audit`) and role-assignment
+  // history. Database triggers reject DELETE on those tables with SQLSTATE
+  // 55000, and their RESTRICT foreign keys make the parent memberships,
+  // Organizations and Better Auth users undeletable. Removing those rows is
+  // therefore impossible by design and is intentionally not attempted.
+  //
+  // The cleanup boundary is strict disposable-database isolation, enforced by
+  // the guards at the top of this file: explicit per-suite opt-in, loopback
+  // host only, exact port 55437, exact database `sap_core_v04_rls_test`, and
+  // the exact owner/runtime usernames. CI provisions a fresh database per job.
+  //
+  // The runtime role this suite created is revoked and dropped so the role
+  // lifecycle stays repeatable, and every teardown error is preserved and
+  // rethrown instead of swallowed.
+  const errors = [];
+  if (connected && runtimeRoleCreated) {
+    try {
+      await owner.query('REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "core" FROM sap_core_runtime');
+      await owner.query('REVOKE USAGE ON SCHEMA "core" FROM sap_core_runtime');
+      await owner.query("DROP ROLE sap_core_runtime");
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  const outcomes = await Promise.allSettled(connected ? [owner.end()] : []);
+  for (const outcome of outcomes) {
+    if (outcome.status === "rejected") errors.push(outcome.reason);
+  }
+  if (errors.length) throw new AggregateError(errors, "V04 RLS teardown failed; the disposable database must be discarded.");
 });

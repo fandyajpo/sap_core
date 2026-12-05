@@ -192,14 +192,6 @@ after(async () => {
         );
       }
 
-      await pool.query(
-        `UPDATE "core"."permission_delegation_policy"
-            SET "is_delegable" = FALSE, "approved_at" = NULL, "approved_by" = NULL
-          WHERE "permission_definition_id" = (
-            SELECT "id" FROM "core"."permission_definition" WHERE "code" = 'organization.read'
-          )`,
-      );
-
       const cleanupQueries = [
         `DELETE FROM "core"."session"
          WHERE "userId" IN (
@@ -315,7 +307,10 @@ test("V03 Better Auth identity integration and V01/V02 regression", async (t) =>
 
     await assert.rejects(
       pool.query('DELETE FROM "core"."user" WHERE "id" = $1', [userId]),
-      (error) => error?.code === "23503",
+      // PostgreSQL reports ON DELETE RESTRICT as 23001 (restrict_violation) and a
+      // NO ACTION check as 23503 (foreign_key_violation); both mean the
+      // constraint blocked the delete, so both are accepted here.
+      (error) => error?.code === "23503" || error?.code === "23001",
       "a session alone must prevent principal deletion",
     );
     const { rows } = await pool.query(
@@ -340,7 +335,8 @@ test("V03 Better Auth identity integration and V01/V02 regression", async (t) =>
 
     await assert.rejects(
       pool.query('DELETE FROM "core"."user" WHERE "id" = $1', [userId]),
-      (error) => error?.code === "23503",
+      // Same RESTRICT (23001) versus NO ACTION (23503) distinction as above.
+      (error) => error?.code === "23503" || error?.code === "23001",
       "an account alone must prevent principal deletion",
     );
     const { rows } = await pool.query(
@@ -840,15 +836,10 @@ test("V03 Better Auth identity integration and V01/V02 regression", async (t) =>
       });
       assert.equal(breakGlassAssignmentGrant.status, 400, "tenant HTTP API must not accept break-glass grants");
 
-      // Simulate an owner-approved delegable permission in this disposable fixture.
-      await pool.query(
-        `UPDATE "core"."permission_delegation_policy"
-            SET "is_delegable" = TRUE, "approved_at" = NOW(), "approved_by" = $1
-          WHERE "permission_definition_id" = (
-            SELECT "id" FROM "core"."permission_definition" WHERE "code" = 'organization.read'
-          )`,
-        [userId],
-      );
+      // `organization.read` is already delegable in the seeded owner-approved
+      // allowlist (migration 13). Neither this suite nor any other may mutate
+      // that shared catalog row: the five suites in this CI job share one
+      // database, so the seeded allowlist must survive every suite unchanged.
 
       const spoofedRoleCreate = await fetch(
         authURL + "/api/organizations/" + organizationId + "/roles",
@@ -934,14 +925,6 @@ test("V03 Better Auth identity integration and V01/V02 regression", async (t) =>
         preservedRevisionRows.map((row) => row.version),
         [2, 1],
         "denied non-delegable revision must leave immutable role history unchanged",
-      );
-
-      await pool.query(
-        `UPDATE "core"."permission_delegation_policy"
-            SET "is_delegable" = FALSE, "approved_at" = NULL, "approved_by" = NULL
-          WHERE "permission_definition_id" = (
-            SELECT "id" FROM "core"."permission_definition" WHERE "code" = 'organization.read'
-          )`,
       );
 
       const firstProfileResponse = await fetch(`${authURL}/account`, {

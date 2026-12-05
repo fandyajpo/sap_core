@@ -47,9 +47,16 @@ jobs:
       - run: pnpm test:v04-role-assignment-production
       - run: pnpm test:v04-role-definition-owner-pre-read
       - run: pnpm test:v04-deny-policy
+      # Audit A-03 / roadmap R01-08: both guard suites were implemented but
+      # never executed by CI, so a regression in either could merge unnoticed.
+      # They are database-free: the safety suite proves its own opt-in and the
+      # boundary suite reads source text only, so the static job is the right one.
+      - run: pnpm test:v04-server-boundary
+      - run: pnpm test:v04-integration-safety
       - run: pnpm test:client-data
       - run: pnpm test:data-table
       - run: pnpm test:organization-members-ui
+      - run: pnpm test:organization-provisioning
       - run: pnpm test:organization-roles-ui
       - run: pnpm test:role-assignments-ui
       - run: node --test tests/architecture-boundaries.unit.test.mjs
@@ -79,6 +86,7 @@ jobs:
       V04_SESSION_LOCK_ALLOW_DISPOSABLE_DB: "1"
       V04_SESSION_HTTP_ALLOW_DISPOSABLE_DB: "1"
       V04_DENY_HTTP_ALLOW_DISPOSABLE_DB: "1"
+      V04_ORGANIZATION_PROVISIONING_ALLOW_DISPOSABLE_DB: "1"
       BETTER_AUTH_URL: http://127.0.0.1:3000
     steps:
       - uses: actions/checkout@v4
@@ -136,6 +144,7 @@ jobs:
       - run: pnpm test:v04-session-revocation:integration
       - run: pnpm test:v04-session-revocation:http
       - run: pnpm test:v04-deny-policy:http
+      - run: pnpm test:v04-organization-provisioning:http
       - name: Show DENY HTTP failure diagnostics
         if: always()
         run: |

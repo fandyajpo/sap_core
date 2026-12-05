@@ -3,24 +3,31 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import pg from "pg";
+import { assertDisposablePostgresUrl, assertLocalHttpOrigin } from "./v04-integration-safety.mjs";
 
 const { Pool } = pg;
-const databaseUrl = process.env.DATABASE_URL;
-const parsed = databaseUrl ? new URL(databaseUrl) : null;
-const authBaseURL = process.env.BETTER_AUTH_URL;
-if (
-  process.env.V04_DENY_HTTP_ALLOW_DISPOSABLE_DB !== "1" ||
-  !parsed ||
-  !["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname) ||
-  parsed.port !== "55432" ||
-  decodeURIComponent(parsed.pathname.slice(1)) !== "sap_core_v03_test" ||
-  !authBaseURL
-) {
-  throw new Error("DENY HTTP integration tests require explicit approval, Better Auth URL, and localhost:55432/sap_core_v03_test.");
-}
+// Strict target guards: only the exact disposable database and loopback auth
+// origin CI provisions may be used; there is no fallback. See
+// tests/v04-integration-safety.mjs.
+assertDisposablePostgresUrl({
+  value: process.env.DATABASE_URL,
+  suiteLabel: "DENY HTTP integration tests",
+  optInEnvName: "V04_DENY_HTTP_ALLOW_DISPOSABLE_DB",
+  expectedPort: 55432,
+  expectedDatabase: "sap_core_v03_test",
+  expectedUsers: ["sap_core"],
+});
+const auth = assertLocalHttpOrigin({
+  value: process.env.BETTER_AUTH_URL,
+  suiteLabel: "DENY HTTP integration tests",
+  optInEnvName: "V04_DENY_HTTP_ALLOW_DISPOSABLE_DB",
+  // Mirrors .github/workflows/validation.yml (BETTER_AUTH_URL of the v03 job).
+  expectedOrigin: "http://127.0.0.1:3000",
+});
 
-const authURL = authBaseURL.replace(/\/+$/, "");
-const authOrigin = new URL(authBaseURL).origin;
+const authURL = auth.baseUrl;
+const authOrigin = auth.origin;
+const databaseUrl = process.env.DATABASE_URL;
 const pool = new Pool({ connectionString: databaseUrl, max: 8 });
 const prefix = `v04-deny-http-${randomUUID()}-`;
 const actors = [];
@@ -30,7 +37,7 @@ function authRequest(path, { method = "GET", body, cookie } = {}) {
   const headers = { origin: authOrigin };
   if (body !== undefined) headers["content-type"] = "application/json";
   if (cookie) headers.cookie = cookie;
-  return fetch(`${authURL}/api/auth${path}`, {
+  return httpFetch(`${authURL}/api/auth${path}`, {
     method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 }
@@ -40,6 +47,14 @@ function sessionCookie(response) {
     ? response.headers.getSetCookie()
     : [response.headers.get("set-cookie") ?? ""];
   return cookies.map(value => value.split(";", 1)[0]).filter(Boolean).join("; ");
+}
+
+// Every HTTP request in this suite must stay on the validated loopback
+// origin and must never follow a redirect: a redirect could carry the
+// session cookie to another host. httpFetch pins redirect: "error" onto
+// every request so no caller can bypass it.
+function httpFetch(url, init = {}) {
+  return fetch(url, { ...init, redirect: "error" });
 }
 
 async function createActor(label, roleCode, existingOrganizationId) {
@@ -53,9 +68,19 @@ async function createActor(label, roleCode, existingOrganizationId) {
   const userId = JSON.parse(text)?.user?.id;
   assert.equal(typeof userId, "string");
   const cookie = sessionCookie(signup);
+  // Track the actor as soon as Better Auth confirms the user exists, before
+  // any fixture SQL runs, so a partially completed setup is still signed out
+  // and diagnosable in teardown. This suite never deletes rows (append-only
+  // DENY policies), so tracking drives sign-out and diagnostics only.
+  const actor = { userId, email, cookie, organizationId: null, membershipId: null };
+  actors.push(actor);
   assert.match(cookie, /session_token=/);
   const organizationId = existingOrganizationId ?? randomUUID();
   const membershipId = randomUUID();
+  // Record the generated IDs before attempting their inserts so teardown can
+  // diagnose a partial setup.
+  actor.organizationId = organizationId;
+  actor.membershipId = membershipId;
   if (!existingOrganizationId) {
     organizationIds.push(organizationId);
     await pool.query(
@@ -84,13 +109,11 @@ async function createActor(label, roleCode, existingOrganizationId) {
      VALUES ($1,$2,$3,'ORGANIZATION'::"core"."RoleScope",$4,FALSE,NOW())`,
     [randomUUID(),membershipId,roles[0].id,userId],
   );
-  const actor = { userId, email, cookie, organizationId, membershipId };
-  actors.push(actor);
   return actor;
 }
 
 async function denyRequest(actor, method, path, body, organizationId = actor.organizationId) {
-  const response = await fetch(`${authURL}/api/organizations/${organizationId}/deny-policies${path}`, {
+  const response = await httpFetch(`${authURL}/api/organizations/${organizationId}/deny-policies${path}`, {
     method,
     headers: { cookie: actor.cookie, origin: authOrigin, "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -104,14 +127,29 @@ before(async () => {
 });
 
 after(async () => {
+  // Fixture lifecycle: the tenant_deny_policy and tenant_deny_audit_event rows
+  // created through the HTTP API are append-only (triggers raise SQLSTATE
+  // 55000 on UPDATE/DELETE), so the suite's user, organization, membership and
+  // policy rows cannot be removed after the run without violating FK-safe,
+  // append-only semantics. Complete cleanup is therefore impossible by design,
+  // and the safety boundary is strict disposable-database isolation: the guard
+  // above only accepts the exact fresh database CI provisions for this job.
+  // Teardown only signs the HTTP actors out (every actor is tracked from the
+  // moment its signup succeeds, so a partial setup is still signed out) and
+  // closes the pool; every failure is preserved and rethrown instead of
+  // swallowed.
   const errors = [];
   for (const actor of actors) {
     try {
       await authRequest("/sign-out", { method: "POST", cookie: actor.cookie, body: {} });
     } catch (error) { errors.push(error); }
   }
-  await pool.end();
-  if (errors.length) throw new AggregateError(errors, "DENY HTTP fixture cleanup failed.");
+  try {
+    await pool.end();
+  } catch (error) {
+    errors.push(error);
+  }
+  if (errors.length) throw new AggregateError(errors, "DENY HTTP fixture cleanup failed; the disposable database must be discarded.");
 });
 
 test("real HTTP DENY lifecycle enforces ORG_OWNER-only create, read, and revoke", async () => {
@@ -152,7 +190,7 @@ test("real HTTP DENY lifecycle enforces ORG_OWNER-only create, read, and revoke"
   assert.equal(outsiderWrite.status, 403);
 
   // Anonymous attempts have no verified actor and are deliberately not stored.
-  const anonymous = await fetch(`${authURL}/api/organizations/${owner.organizationId}/deny-policies`, {
+  const anonymous = await httpFetch(`${authURL}/api/organizations/${owner.organizationId}/deny-policies`, {
     method: "POST",
     headers: { origin: authOrigin, "content-type": "application/json" },
     body: JSON.stringify(input),
