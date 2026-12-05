@@ -24,6 +24,7 @@ const requiredServerOnlyModules = [
   "lib/verified-session-lock.ts",
   "lib/tenant-role-definition-service.ts",
   "lib/organization-provisioning-service.ts",
+  "lib/organization-workspace-reader.ts",
 ];
 
 const pureDomainModules = [
