@@ -1,7 +1,7 @@
 # Phase 0.3 — Technical Validation Execution Register
 
 **Overall state:** `IN_PROGRESS`  
-**Baseline commit inspected:** `847eff88d82967d931afed7335254d605b46cdad`  
+**Baseline commit inspected:** `708bbadbcc80f4bf9f3cbbddd103c9d6077ae032` (branch `transfer/organization-workspace-ui`; the working tree also holds uncommitted changes, recorded but never counted as evidence — each section below states the baseline it was taken at)  
 **Rule:** A validation is PASS only when reproducible evidence exists. Missing artifacts are BLOCKED / NOT RUN, never PASS and never automatically FAIL.
 
 | ID | Validation | Current state | Exit evidence |
@@ -83,7 +83,7 @@ This evidence update does not clear or promote any validation gate.
 - Add a disposable PostgreSQL environment.
 - Add the ten-schema Prisma proof of concept without implementing ERP workflows.
 - Add deterministic install, lint/typecheck, Prisma validate/generate/migrate and test scripts.
-- CI runs static validation and the V03 integration suite on pull requests and pushes to `main`.
+- CI runs ten jobs on pull requests and on manual dispatch only — never on pushes to `main`; the job and suite inventory is in the R01-08 section below.
 
 ### Stage 2 — Database architecture proof
 
@@ -300,3 +300,98 @@ The implementation adds membership-bound exact-scope DENY policy persistence and
 The pinned replay job applied migration 14 (`20261109160000_v04_explicit_deny_policy`) in disposable CI and verified the expected migration history and policy/audit tables. This is not hosted migration evidence.
 
 **Result:** DENY implementation and PR-head disposable CI = PASS. Hosted/production V04 acceptance remains **BLOCKED**: the hosted Prisma Postgres credential was previously observed as a superuser, so RLS must not be represented as protection against arbitrary SQL under that credential. Hosted database access, migration, role/grant changes, deployment, and production smoke tests remain separately gated. No hosted resource was touched by PR #72.
+
+
+## R01-08 CI gate completeness and current job inventory — 2026-11-11
+
+**Baseline:** `708bbadbcc80f4bf9f3cbbddd103c9d6077ae032` on `transfer/organization-workspace-ui`, plus uncommitted working-tree changes. The change described here is not executed evidence: no test, lint, typecheck or build was run for this record.
+
+**What changed:** `pnpm test:v04-server-boundary` and `pnpm test:v04-integration-safety` were added to the `static` job. Both suites existed but were never executed by CI (audit finding A-03) — a regression in either could have merged unnoticed. Neither opens a database: the safety suite approves its own opt-in and tests URL handling in memory, and the boundary suite reads source text only.
+
+**Script coverage:** all 30 `test:*` scripts in `package.json` now run in one of the ten jobs below. No suite is implemented-but-unexecuted.
+
+| Job | Suites it runs |
+|---|---|
+| `static` | Prisma validate/generate, lint, typecheck, build, then 18 test steps: `tenant-target-context`, `authorization-policy`, `organization-members-reader`, `v04-transaction-boundary`, `v04-session-revocation:unit`, `v04-role-assignment`, `v04-role-assignment-production`, `v04-role-definition-owner-pre-read`, `v04-deny-policy`, `v04-server-boundary`, `v04-integration-safety`, `client-data`, `data-table`, `organization-members-ui`, `organization-provisioning`, `organization-roles-ui`, `role-assignments-ui`, plus `node --test tests/architecture-boundaries.unit.test.mjs` |
+| `v03-integration` | `v03`, `v04-session-revocation:integration`, `v04-session-revocation:http`, `v04-deny-policy:http`, `v04-organization-provisioning:http` |
+| `v04-pinned-replay` | migrations 1–8 replay, `d7`, staged migrations 9–15, `d8` |
+| `d1-integration` | `d1` |
+| `d6-integration` | `d6` |
+| `d7-integration` | `d7`, `v04-tenant-guc` |
+| `d8-integration` | `d8` |
+| `v04-deny-integration` | `v04-deny-policy:integration` |
+| `v04-application-adversarial` | `v04-application-adversarial` |
+| `v04-rls-integration` | `v04-rls` |
+
+**Notes on this refresh**
+
+1. The two newly wired suites were checked by reading their assertions against the source they inspect, not by running them: the four `v04-server-boundary` assertions match `src/lib/prisma.ts` line 1, `src/lib/scoped-access.ts` lines 1/38/47, and the absence of a `scopedAccessDatabase` export; the `v04-integration-safety` expected messages match `tests/v04-integration-safety.mjs` lines 24, 49, 76, 81, 86, 90, 95 and 126–135. This is a code reading, not a result.
+2. Historical per-run job counts recorded earlier in this register ("seven jobs", "all eight jobs", "9/9 jobs") describe the workflow as it stood at those runs. The current workflow has ten jobs; those counts are not stale claims about today's file, and they are left as recorded.
+3. `tests/architecture-boundaries.unit.test.mjs` now requires a `server-only` marker on `src/lib/organization-workspace-reader.ts`, so that boundary is enforced rather than assumed.
+4. Bounded finding recorded separately, not executed evidence: the workspace bootstrap read resolves to `null` under the non-owner runtime role because it reads outside a transaction without `app.user_id`/`app.organization_id` set — see [V04.7 finding](v04.7-workspace-bootstrap-rls-finding-2026-11-11.md). It changes no V04 state.
+
+**Gate state:** V04 remains `BLOCKED`; V05–V10 and Phase 1 remain `BLOCKED`. R01-08 is `IMPLEMENTED`; the R01-02 drift job, R01-03 concurrency schedules and R01-04…R01-07 remain outstanding.
+
+
+## PR #92 CI evidence and its two failures — 2026-11-13
+
+**This is executed CI evidence, read from GitHub, not a local run.** Run [#43344185885](https://github.com/fandyajpo/sap_core/actions/runs/43344185885) on PR [#92](https://github.com/fandyajpo/sap_core/pull/92) head `b9d656d`, on branch `feat/organization-workspace-ui`: **2 failed, 8 passed**.
+
+| Job | Result |
+|---|---|
+| `static` | **FAILED** — `node --test tests/architecture-boundaries.unit.test.mjs`, 5 pass / 1 fail |
+| `v03-integration` | **FAILED** — `pnpm test:v03`, 4 pass / 2 fail |
+| `d1-integration`, `d6-integration`, `d7-integration`, `d8-integration`, `v04-deny-integration`, `v04-pinned-replay`, `v04-application-adversarial`, `v04-rls-integration` | passed |
+
+### Failure 1 — route present, mapping absent
+
+`organization API routes import their expected protected service` fails with `actual` containing `app/api/organizations/route.ts` and `expected` missing it. The branch has the provisioning route; its `tests/architecture-boundaries.unit.test.mjs` has no mapping entry for it. This is a stale test against changed application shape, not a product defect — and commit `708bbad` adds exactly that mapping, plus the server-only and pure-domain entries.
+
+### Failure 2 — page text changed, assertion not updated
+
+`tests/v03-better-auth.integration.test.mjs:1130` asserts the home page HTML matches `/Authentication is not authorization/`. That branch's home page renders "Access is checked for every workspace" instead, so the assertion fails. The same signal is also why that branch's onboarding form shows an **Organization name input with `maxLength="160"` and a separate "Paste your organization ID" workspace-entry form** — the pre-`name`-column implementation, not the one prepared for transfer.
+
+The transferred implementation deliberately keeps the original `<h2>Authentication is not authorization</h2>` aside (`src/app/page.tsx` line 51), so this assertion still matches there.
+
+### What this means for the transfer branch
+
+- `transfer/organization-workspace-ui` at `708bbad` **has no checks at all**: `.github/workflows/validation.yml` triggers on `pull_request` and `workflow_dispatch` only, and that branch is not PR #92's head. Pushing it alone executes nothing.
+- To execute the transferred work in CI, the commit must reach a branch that a pull request tracks (`feat/organization-workspace-ui`) or become the head of its own pull request.
+- Those two branch trees have diverged: PR #92's head carries a different, earlier implementation of the same feature (manual Organization ID entry, 120→160 character name, no `name` column). A merge will conflict in `src/app/page.tsx`, `src/app/home.module.css`, the onboarding component and its stylesheet, `validation.yml`, `tests/architecture-boundaries.unit.test.mjs` and `tests/v03-better-auth.integration.test.mjs`.
+- No local test, build, lint, typecheck, migration or Prisma command was run for this record; it records CI's own output only.
+
+
+## First real execution of the transferred work — Vercel Sandbox, 2026-11-13
+
+**This is executed evidence**, not a code reading. Environment: Vercel Sandbox `sap-core-test` (session `sbx_GADYWlhptCArfWuzdpCEry8KtW4R`, region `sin1`, 2 vCPU / 4 GB), a fresh `git clone --depth 1 --branch transfer/organization-workspace-ui` of `fandyajpo/sap_core` at `708bbadbcc80f4bf9f3cbbddd103c9d6077ae032`, Node `v24.23.0`, pnpm `10.20.0`, and PostgreSQL **18.6** created locally on `127.0.0.1:55432` (the sandbox image ships 18, not the pinned 17.6).
+
+| Check | Result |
+|---|---|
+| `pnpm install --frozen-lockfile` | passed, 510 packages |
+| `pnpm db:validate` | passed |
+| `pnpm db:generate` | passed, client generated in 250 ms |
+| `pnpm typecheck` | **failed** → passed after the `</ul>` fix below |
+| `pnpm lint` | **failed** (parse error) → passed, 0 errors, 2 warnings |
+| `pnpm build` | passed — 19 routes, including `/api/organizations` and `/organizations/[organizationId]` |
+| `node --test tests/architecture-boundaries.unit.test.mjs` | **passed 6/6** — the suite that fails on PR #92 head |
+| the 17 database-free unit suites from the `static` job | **passed, 116 tests, 0 failures** |
+| `pnpm test:v04-organization-provisioning:http` (fresh database, `pnpm dev`) | **passed 8/8** |
+| `pnpm test:v03` (fresh database, `pnpm dev`) | 4 passed, 2 failed — see the SQLSTATE finding below |
+
+The provisioning suite's eight cases all passed against a real Better Auth server and a real database: atomic Organization creation with the caller's initial `ORG_OWNER`, 401 for an unauthenticated caller, rejection of client-supplied identity/tenant/role/unknown fields, malformed JSON without internal detail, a stable 409 for an existing current membership, concurrent provisioning producing exactly one Organization, a revoked session refused, and a cross-tenant target never widening another Organization.
+
+### Bug found and fixed — `organization-shell.tsx` closed `<ol>` with `</ul>`
+
+`src/components/organization-shell/organization-shell.tsx` line 184 closed the breadcrumb `<ol className={styles.breadcrumbList}>` with `</ul>`. That is a hard parse failure: `tsc` reported `TS17002 Expected corresponding JSX closing tag for 'ol'` and `eslint` reported the same at `organization-shell.tsx:184`. Since `pnpm typecheck`, `pnpm lint` and `pnpm build` all run in the `static` job, commit `708bbad` as transferred could never have gone green. It is fixed to `</ol>` in the working tree, and the fix was applied identically inside the sandbox before `typecheck`, `lint` and `build` were re-run.
+
+### Portability finding — RESTRICT raises `23001`, not `23503`
+
+`tests/v03-better-auth.integration.test.mjs` asserted `error?.code === "23503"` for two `ON DELETE RESTRICT` foreign keys. On PostgreSQL **18.6** the delete is blocked with SQLSTATE **23001** (`restrict_violation`) and the message `violates RESTRICT setting of foreign key constraint`, so both assertions failed even though the constraint did exactly what the test wanted. On PostgreSQL **17.6** the same two tests pass — PR #92's `v03-integration` log shows both as ✔ before its unrelated page-text failure. The predicate now accepts `23503` or `23001`, and the reason is recorded in the test. **This widening was applied after the sandbox run and has not been re-executed**, so it is a reasoned fix, not a verified one.
+
+### Environment finding — the suites need `pnpm dev`, not `next start`
+
+Running the built server (`pnpm start`, production mode) made Better Auth rate-limit the suite's signups: every later actor received `429 Too many requests` and the provisioning suite failed on eight tests. CI's `v03-integration` job starts `pnpm dev` (development mode), where the limiter does not trip, so this is an environment mismatch and not a defect in the suite. Run these suites against `pnpm dev`, as CI does.
+
+The first attempt to run the provisioning suite without `V04_ORGANIZATION_PROVISIONING_ALLOW_DISPOSABLE_DB=1` was refused by the shared guard with its opt-in message — the guard working as designed, not a failure.
+
+**Nothing was committed, pushed, merged or applied to the repository by these runs.** The sandbox clone and its database were disposable.
